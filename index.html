@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>L10N 프리랜서 관리</title>
+<script src="https://accounts.google.com/gsi/client" async></script>
 <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
@@ -714,8 +715,18 @@ function tryUnlock(){
       <div class="empty-state" style="padding:20px">엑셀 파일을 업로드하면 프리랜서 목록이 표시됩니다</div>
     </div>
 
+    <details id="req_drive_settings" style="margin-bottom:12px;font-size:13px;color:#475569">
+      <summary style="cursor:pointer">작업 시트 권한 설정</summary>
+      <div class="field" style="margin-top:8px">
+        <label for="req_drive_client_id">Google OAuth 클라이언트 ID</label>
+        <input type="text" id="req_drive_client_id" style="width:100%;padding:8px;font:inherit" spellcheck="false"
+          placeholder="…apps.googleusercontent.com">
+        <button type="button" id="req_drive_connect" onclick="checkRequestDriveConnection()" style="margin-top:6px">Google Drive 연결 확인</button>
+        <div id="req_drive_connection_status" role="status" style="margin-top:4px"></div>
+      </div>
+    </details>
     <button class="btn-invoice" id="btn_request_send" onclick="handleRequestSend()">📨 번역 요청 발송</button>
-    <div class="inv-status" id="request-status"></div>
+    <div class="inv-status" id="request-status" role="status" style="white-space:pre-line"></div>
   </div>
 
   <!-- 요청 현황 보드 -->
@@ -2471,6 +2482,145 @@ function makeRequestMessage(slackUserId, 이름, fields) {
   return msg;
 }
 
+
+const REQUEST_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+const requestDriveClientInput = document.getElementById('req_drive_client_id');
+requestDriveClientInput.value = localStorage.getItem('request_drive_client_id') || '';
+requestDriveClientInput.addEventListener('change', () => {
+  localStorage.setItem('request_drive_client_id', requestDriveClientInput.value.trim());
+});
+let requestDriveSession;
+
+function requestSpreadsheetId(link) {
+  let url;
+  try {
+    url = new URL(link);
+  } catch {
+    return '';
+  }
+  if (url.origin !== 'https://docs.google.com' || !url.pathname.startsWith('/spreadsheets/')) return '';
+  const match = url.pathname.match(/^\/spreadsheets\/(?:u\/\d+\/)?d\/([\w-]+)(?:\/|$)/);
+  if (!match || match[1] === 'e') {
+    throw new Error('공유 설정에서 복사한 Google 스프레드시트 링크를 입력해주세요.');
+  }
+  return match[1];
+}
+
+function requestFreelancerEmail(info) {
+  const raw = String(info['작업 시트 이메일'] || '').trim() || String(info['이메일'] || '').trim();
+  const emails = [...new Set(raw.toLowerCase().split(/[,;\s]+/).filter(Boolean))];
+  if (emails.length !== 1 || !/^[^@<>]+@[^@<>.]+(?:\.[^@<>.]+)+$/.test(emails[0])) {
+    throw new Error('관리시트 List 탭의 작업 시트 이메일에 Google 계정 주소를 하나 입력해주세요.');
+  }
+  return emails[0];
+}
+
+function requestDriveToken() {
+  const clientId = requestDriveClientInput.value.trim();
+  if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(clientId)) {
+    document.getElementById('req_drive_settings').open = true;
+    throw new Error('작업 시트 권한 설정에 Google OAuth 클라이언트 ID를 입력해주세요.');
+  }
+  const oauth = window.google?.accounts?.oauth2;
+  if (!oauth) throw new Error('Google 로그인 모듈을 불러오지 못했습니다. 페이지를 새로고침해주세요.');
+  if (requestDriveSession?.clientId === clientId && requestDriveSession.expiresAt > Date.now()) {
+    return requestDriveSession.token;
+  }
+
+  return new Promise((resolve, reject) => {
+    const client = oauth.initTokenClient({
+      client_id: clientId,
+      scope: REQUEST_DRIVE_SCOPE,
+      include_granted_scopes: false,
+      callback: response => {
+        if (!response.access_token || !oauth.hasGrantedAllScopes(response, REQUEST_DRIVE_SCOPE)) {
+          reject(new Error('Google Drive 권한을 승인한 뒤 다시 발송해주세요.'));
+          return;
+        }
+        const token = response.access_token;
+        requestDriveSession = { clientId, token, expiresAt: Date.now() + (Number(response.expires_in) - 60) * 1000 };
+        resolve(token);
+      },
+      error_callback: () => reject(new Error('Google 로그인 창이 닫혔거나 차단됐습니다. 팝업을 허용하고 다시 발송해주세요.')),
+    });
+    client.requestAccessToken({ prompt: 'select_account' });
+  });
+}
+
+async function requestDriveApi(token, path, query, method = 'GET', body) {
+  const headers = { Authorization: 'Bearer ' + token };
+  if (body) headers['Content-Type'] = 'application/json';
+  const params = new URLSearchParams(path.startsWith('files/') ? { supportsAllDrives: 'true', ...query } : query);
+  const res = await fetch('https://www.googleapis.com/drive/v3/' + path + '?' + params, {
+    method, headers, body: body && JSON.stringify(body),
+  });
+  if (res.status === 401) {
+    requestDriveSession = undefined;
+    throw new Error('Google Drive 로그인이 만료됐습니다. 다시 발송해주세요.');
+  }
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || 'Google Drive 요청 실패 (' + res.status + ')');
+  return data;
+}
+
+async function checkRequestDriveConnection() {
+  const button = document.getElementById('req_drive_connect');
+  const status = document.getElementById('req_drive_connection_status');
+  button.disabled = true;
+  status.textContent = 'Google Drive 연결 확인 중...';
+  try {
+    const token = await requestDriveToken();
+    const about = await requestDriveApi(token, 'about', { fields: 'user(emailAddress)' });
+    status.textContent = 'Google Drive 연결됨 · ' + about.user.emailAddress;
+  } catch (e) {
+    status.textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadRequestDriveAccess(token, fileId) {
+  const path = 'files/' + fileId;
+  const file = await requestDriveApi(token, path, { fields: 'mimeType,capabilities(canShare)' });
+  if (file.mimeType !== 'application/vnd.google-apps.spreadsheet') {
+    throw new Error('Google 스프레드시트 링크인지 확인해주세요.');
+  }
+  const permissions = [];
+  let pageToken;
+  do {
+    const page = await requestDriveApi(token, path + '/permissions', {
+      fields: 'nextPageToken,permissions(id,type,role,emailAddress,deleted,view,expirationTime,permissionDetails(inherited))',
+      pageSize: '100',
+      ...(pageToken ? { pageToken } : {}),
+    });
+    permissions.push(...(page.permissions || []));
+    pageToken = page.nextPageToken;
+  } while (pageToken);
+  return { path: path + '/permissions', canShare: file.capabilities?.canShare, permissions };
+}
+
+async function ensureRequestSheetEditor(token, access, email) {
+  const active = access.permissions.filter(p => !p.deleted && !p.view &&
+    (!p.expirationTime || Date.parse(p.expirationTime) > Date.now()));
+  const user = active.find(p => p.type === 'user' && p.emailAddress?.toLowerCase() === email);
+  const editorRoles = ['owner', 'organizer', 'fileOrganizer', 'writer'];
+  if (editorRoles.includes(user?.role) || active.some(p => p.type === 'anyone' && p.role === 'writer')) {
+    return false;
+  }
+  if (!access.canShare) throw new Error('현재 Google 계정에 작업 시트 공유 권한이 없습니다.');
+
+  const inheritedOnly = user?.permissionDetails?.length && user.permissionDetails.every(detail => detail.inherited);
+  const canUpdate = user && !inheritedOnly;
+  if (canUpdate) {
+    await requestDriveApi(token, access.path + '/' + encodeURIComponent(user.id), {}, 'PATCH', { role: 'writer' });
+    user.role = 'writer';
+  } else {
+    await requestDriveApi(token, access.path, {}, 'POST', { type: 'user', role: 'writer', emailAddress: email });
+    access.permissions.unshift({ type: 'user', role: 'writer', emailAddress: email });
+  }
+  return true;
+}
+
 async function handleRequestSend() {
   const game = document.getElementById('req_game').value.trim();
   const deadline = document.getElementById('req_deadline').value.trim();
@@ -2493,44 +2643,96 @@ async function handleRequestSend() {
 
   const checks = [...document.querySelectorAll('.req-check:checked')];
   if (!checks.length) { alert('보낼 대상을 선택해주세요.'); return; }
-  const targets = checks.map(c => g_requestList[parseInt(c.dataset.idx)]);
-  if (!confirm(`${targets.length}명에게 번역 요청을 보내시겠습니까?`)) return;
+  const targets = checks.filter(c => !c.disabled).map(c => g_requestList[parseInt(c.dataset.idx)]);
+  if (!targets.length) { alert('슬랙 채널이 등록된 대상을 선택해주세요.'); return; }
 
   const status = document.getElementById('request-status');
   const btn = document.getElementById('btn_request_send');
+  const showStatus = (type, message) => {
+    status.className = 'inv-status ' + type;
+    status.textContent = message;
+  };
   btn.disabled = true;
-  let ok = 0, fail = 0;
-  for (let i = 0; i < targets.length; i++) {
-    const f = targets[i];
-    const channel = String(f.info['슬랙 채널'] || '').trim();
-    const slackId = String(f.info['슬랙 ID'] || '').trim();
-    status.textContent = `📨 (${i+1}/${targets.length}) ${f.이름} 전송 중...`;
-    try {
-      const sent = await slackPostMessage(channel, makeRequestMessage(slackId || null, f.이름, fields));
-      // Supabase에 "이 메시지 = 이 요청" 저장 (Apps Script가 읽어서 처리)
-      await supaFetch('translation_requests', 'POST', {
-        tab_name: f.tabName,
-        freelancer_name: f.이름,
-        channel: sent.channel || channel,
-        message_ts: sent.ts,
-        work_month: fields.work_month,
-        deadline: fields.deadline,
-        deadline_time: fields.deadline_time,
-        game: fields.game,
-        item: fields.item,
-        new_words: fields.new_words,
-        rep_words: fields.rep_words,
-        work_sheet: fields.work_sheet,
-        note: fields.note,
-        status: 'sent',
-      });
-      ok++;
-    } catch(e) { fail++; }
-    await new Promise(r => setTimeout(r, 300));
+
+  let sentCount = 0;
+  let sharedCount = 0;
+  let unsentCount = 0;
+  const issues = [];
+  try {
+    const fileId = requestSpreadsheetId(fields.work_sheet);
+    const driveConfigured = Boolean(requestDriveClientInput.value.trim());
+    const recipients = [];
+    for (const f of targets) {
+      try {
+        recipients.push({ f, email: fileId && driveConfigured ? requestFreelancerEmail(f.info) : '' });
+      } catch (e) {
+        unsentCount++;
+        issues.push(`${f.이름}: ${e.message}`);
+      }
+    }
+    if (!recipients.length) {
+      showStatus('error', ['발송된 요청이 없습니다.', ...issues].join('\n'));
+      return;
+    }
+    const checkSharing = recipients.some(recipient => recipient.email);
+    const sharingNotice = checkSharing
+      ? '\n작업 시트에 편집 권한이 필요한 대상은 자동으로 추가됩니다.'
+      : fileId ? '\nGoogle Drive 연결 전에는 작업 시트 권한을 확인하지 않습니다.' : '';
+    const skippedNotice = unsentCount ? `\n권한 설정을 확인해야 하는 ${unsentCount}명은 보류됩니다.` : '';
+    if (!confirm(`${recipients.length}명에게 번역 요청을 보내시겠습니까?${sharingNotice}${skippedNotice}`)) return;
+
+    let token, access;
+    if (checkSharing) {
+      showStatus('loading', '작업 시트 권한 확인 중...');
+      token = await requestDriveToken();
+      access = await loadRequestDriveAccess(token, fileId);
+    }
+    for (let i = 0; i < recipients.length; i++) {
+      const { f, email } = recipients[i];
+      const channel = String(f.info['슬랙 채널'] || '').trim();
+      const slackId = String(f.info['슬랙 ID'] || '').trim();
+      showStatus('loading', `(${i + 1}/${recipients.length}) ${f.이름} 처리 중...`);
+      let sent;
+      let stage = fileId ? '작업 시트 공유' : '슬랙 발송';
+      try {
+        if (access && await ensureRequestSheetEditor(token, access, email)) sharedCount++;
+        stage = '슬랙 발송';
+        sent = await slackPostMessage(channel, makeRequestMessage(slackId || null, f.이름, fields));
+        sentCount++;
+        stage = '슬랙 발송 완료, 현황 기록 실패';
+        await supaFetch('translation_requests', 'POST', {
+          tab_name: f.tabName,
+          freelancer_name: f.이름,
+          channel: sent.channel || channel,
+          message_ts: sent.ts,
+          work_month: fields.work_month,
+          deadline: fields.deadline,
+          deadline_time: fields.deadline_time,
+          game: fields.game,
+          item: fields.item,
+          new_words: fields.new_words,
+          rep_words: fields.rep_words,
+          work_sheet: fields.work_sheet,
+          note: fields.note,
+          status: 'sent',
+        });
+      } catch (e) {
+        if (!sent) unsentCount++;
+        issues.push(`${f.이름}: ${stage} · ${e.message}`);
+      }
+      await new Promise(r => setTimeout(r, 300));
+    }
+
+    const summary = [`슬랙 발송 ${sentCount}명`];
+    if (checkSharing) summary.push(`편집 권한 부여 ${sharedCount}명`);
+    if (unsentCount) summary.push(`미발송 ${unsentCount}명`);
+    showStatus(issues.length ? 'error' : 'success', [summary.join(' · '), ...issues].join('\n'));
+    if (sentCount) loadRequestBoard();
+  } catch (e) {
+    showStatus('error', ['발송된 요청이 없습니다. ' + e.message, ...issues].join('\n'));
+  } finally {
+    btn.disabled = false;
   }
-  btn.disabled = false;
-  status.textContent = `✅ ${ok}명 발송 완료${fail ? ` / ❌ ${fail}명 실패` : ''}`;
-  loadRequestBoard();   // 발송 직후 현황 갱신
 }
 
 // ── 요청 현황 보드 ──
